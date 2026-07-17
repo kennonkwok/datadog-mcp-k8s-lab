@@ -1,0 +1,39 @@
+# Scenario 5 — ImagePullBackOff
+# Planted fault: the image tag does not exist in the registry. The kubelet
+# cannot pull it, cycles through ErrImagePull -> ImagePullBackOff.
+# Expected diagnosis: bad image reference (tag nginx:v99-does-not-exist).
+# The signal is the pull error event; there are no app logs because the
+# container never starts.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-worker
+  namespace: k8s-lab
+  labels:
+    app: notification-worker
+    service: notification-worker
+    env: lab
+    team: platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notification-worker
+  template:
+    metadata:
+      labels:
+        app: notification-worker
+        service: notification-worker
+        env: lab
+        team: platform
+    spec:
+      containers:
+        - name: notification-worker
+          image: nginx:v99-does-not-exist   # <-- tag not in registry
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

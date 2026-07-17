@@ -1,0 +1,40 @@
+# Scenario 2 — OOMKilled
+# Planted fault: the workload allocates ~150Mi but the memory limit is 64Mi.
+# The kernel OOM-kills the container; Kubernetes restarts it and it happens again.
+# Expected diagnosis: memory LIMIT is too low for the workload's real footprint
+# (limit-too-low, not a leak) — last state is OOMKilled, exit code 137.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: image-resizer
+  namespace: k8s-lab
+  labels:
+    app: image-resizer
+    service: image-resizer
+    env: lab
+    team: media
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: image-resizer
+  template:
+    metadata:
+      labels:
+        app: image-resizer
+        service: image-resizer
+        env: lab
+        team: media
+    spec:
+      containers:
+        - name: image-resizer
+          image: polinux/stress:latest
+          command: ["stress"]
+          args: ["--vm", "1", "--vm-bytes", "150M", "--vm-hang", "0"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi   # <-- too low: workload needs ~150Mi

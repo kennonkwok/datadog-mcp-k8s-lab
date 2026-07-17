@@ -1,0 +1,53 @@
+# Scenario 3 — Stuck rollout
+# Planted fault: a "new version" ships with a readiness probe pointing at
+# /healthz, but this container (nginx) serves 404 on that path. Pods start but
+# never pass readiness, so the Deployment can never report available replicas
+# and the rollout never completes (ProgressDeadlineExceeded).
+# Expected diagnosis: readiness probe path is wrong for the app -> pods never
+# become Ready -> rollout stuck. Pods are Running (not crashing); the signal is
+# in the readiness config, not the logs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-gateway
+  namespace: k8s-lab
+  labels:
+    app: payment-gateway
+    service: payment-gateway
+    env: lab
+    team: payments
+  annotations:
+    lab.datadoghq.com/note: "simulates a v2 rollout with a broken readiness probe"
+spec:
+  replicas: 2
+  progressDeadlineSeconds: 120
+  selector:
+    matchLabels:
+      app: payment-gateway
+  template:
+    metadata:
+      labels:
+        app: payment-gateway
+        service: payment-gateway
+        env: lab
+        team: payments
+        version: v2
+    spec:
+      containers:
+        - name: payment-gateway
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz   # <-- nginx returns 404 here; probe never passes
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

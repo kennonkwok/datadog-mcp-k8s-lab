@@ -1,0 +1,42 @@
+# Scenario 1 — CrashLoopBackOff
+# Planted fault: the container exits 1 on startup because a required config
+# value is missing. Kubernetes restarts it, it crashes again -> CrashLoopBackOff.
+# Expected diagnosis: app fails at startup (missing DATABASE_URL); the reason is
+# in the container logs, not the pod status alone.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: k8s-lab
+  labels:
+    app: checkout-api
+    service: checkout-api
+    env: lab
+    team: payments
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: checkout-api
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+        service: checkout-api
+        env: lab
+        team: payments
+    spec:
+      containers:
+        - name: checkout-api
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - 'echo "FATAL: required config DATABASE_URL is not set — aborting startup"; sleep 2; exit 1'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

@@ -1,0 +1,65 @@
+# Scenario 7 — HPA never scales (wrong scaleTargetRef)
+# Planted fault: the HPA targets a Deployment name that doesn't exist
+# ("web-frontend-svc" instead of the real "web-frontend"). The HPA can never
+# resolve a scale target, so it reports AbleToScale: False / FailedGetScale
+# and never adjusts replicas — a common real HPA misconfig, distinct from a
+# metrics-pipeline problem (this one is a naming bug, not a missing
+# metrics-server).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-frontend
+  namespace: k8s-lab
+  labels:
+    app: web-frontend
+    service: web-frontend
+    env: lab
+    team: platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web-frontend
+  template:
+    metadata:
+      labels:
+        app: web-frontend
+        service: web-frontend
+        env: lab
+        team: platform
+    spec:
+      containers:
+        - name: web-frontend
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web-frontend-hpa
+  namespace: k8s-lab
+  labels:
+    app: web-frontend
+    team: platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web-frontend-svc   # <-- wrong name; real deployment is "web-frontend"
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50

@@ -1,0 +1,63 @@
+# Datadog Agent Helm values — local troubleshooting lab
+#
+# Chart: datadog/datadog (Helm chart, NOT the Operator).
+# Why the Helm chart: on a throwaway local single-node cluster it's one
+# `helm install` with no CRD/controller to manage. The Operator's value is
+# lifecycle management we don't need for a lab.
+#
+# The whole point of this file: turn on Kubernetes resource collection
+# (orchestratorExplorer) + the cluster agent, so the MCP `kubernetes` toolset
+# has data to read. Everything else is kept minimal.
+
+datadog:
+  # apiKey is injected at install time from 1Password (see bootstrap.sh) via
+  # --set datadog.apiKey=... — do NOT hardcode it here.
+  site: datadoghq.com            # US1. Change to match your org's site if different.
+  clusterName: mcp-k8s-lab       # shows up as kube_cluster_name; use this as scope_filter in verify.yaml
+
+  # --- Kubernetes resource collection: the reason this lab works ---
+  orchestratorExplorer:
+    enabled: true                # feeds search/describe/manifest MCP tools (default true; explicit for clarity)
+
+  # Container logs -> Datadog, so Exercise 1 (CrashLoop) can read the startup
+  # failure message through the MCP core `logs` tools.
+  logs:
+    enabled: true
+    containerCollectAll: true
+
+  # kube-state-metrics gives resource status/metrics used by the OOM/scheduling exercises.
+  kubeStateMetricsEnabled: true
+
+  # Kubernetes Events -> Datadog Events Explorer. This is a SEPARATE path from
+  # orchestrator resource collection. It's what surfaces "Insufficient cpu"
+  # (Ex4) and "Failed to pull image" (Ex5). Chart default is already true; set
+  # explicitly so it's a deliberate part of the lab, not an accident.
+  # NOTE: events are read via the MCP `core` toolset (search_datadog_events),
+  # NOT the `kubernetes` toolset — the lab exercises reflect that.
+  collectEvents: true
+
+  # Keep the footprint small on a laptop-sized node.
+  processAgent:
+    enabled: true                # required for orchestrator pod/container collection
+    processCollection: false     # don't need full process tree for the lab
+
+  apm:
+    portEnabled: false           # no tracing in this lab
+
+# Cluster agent is REQUIRED for orchestratorExplorer — it does the resource
+# collection and leader election. Single replica is fine for one node.
+clusterAgent:
+  enabled: true
+  replicas: 1
+
+# Single node -> one node agent. Defaults are fine; nothing to override.
+agents:
+  containers:
+    agent:
+      # Modest resource requests so the agent itself doesn't starve the node
+      # (leaves room for the small lab pods; the 8-core analytics-batch is
+      # meant to stay Pending regardless).
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi

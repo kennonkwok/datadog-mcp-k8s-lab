@@ -1,0 +1,264 @@
+# Environment verification contract — MCP Kubernetes troubleshooting lab
+#
+# Derived from lab-guide.md §3 (prerequisites) and setup/README.md.
+#
+# This contract verifies the ENVIRONMENT is ready — i.e. that a learner starting
+# the lab will actually get data through the MCP, and that each planted fault is
+# in the state the exercise expects. Because the `kubernetes` toolset queries the
+# same orchestrator backend the Datadog Agent populates, every planted fault below
+# is directly MCP-queryable, not just kubectl-queryable.
+#
+# All 7 exercises verified live against a real minikube/colima + agent deployment
+# (2026-07-17). Real gaps surfaced during that run and are captured below:
+#   1. `service:<name>` log/metric queries return empty — these manifests have no
+#      unified service tagging. Use `kube_deployment:<name>` instead.
+#   2. `container.memory.usage` returns NO DATA for pods that OOM faster than the
+#      runtime-metrics sampling interval (image-resizer). Don't gate on it.
+#   3. Kubernetes Events (core toolset) aren't reliably tag-filterable — a
+#      `kube_deployment:` filter on search_datadog_events came back empty even
+#      when the event existed. Plain-text resource-name queries work reliably.
+#   4. `resourceQuota` / `limitRange` are NOT supported `kind` values anywhere in
+#      the kubernetes toolset — confirmed against the live tool schema. Quota
+#      diagnosis depends entirely on Deployment status + core events text.
+#   5. A deleted-and-recreated resource can leave a stale record in search results
+#      tagged kube_deleted:true alongside the current kube_deleted:false one —
+#      filter on kube_deleted:false when a query returns duplicates.
+#
+# Exercises 6 and 7 cover namespace-quota and autoscaling scenarios that the
+# original 5 incident-response scenarios didn't exercise — quota/governance and
+# HPA misconfiguration are common real-world triage themes beyond crash/OOM/
+# scheduling basics.
+
+poc: mcp-k8s-troubleshooting-lab
+description: Local single-node cluster with seven planted Kubernetes faults, visible to the Datadog MCP kubernetes toolset.
+owner: Kennon Kwok
+status: draft
+
+environment:
+  kube_context: minikube                     # or colima, per DRIVER in bootstrap.sh
+  namespace: k8s-lab                         # planted-fault workloads (exercises 1-5, 7)
+  quota_namespace: k8s-lab-quota             # exercise 6 — isolated so its ResourceQuota can't affect other exercises
+  agent_namespace: datadog                   # where the Datadog Agent is installed
+  datadog_org: your-datadog-org
+  datadog_site: datadoghq.com                # change for non-US1 (must match bootstrap DD_SITE)
+  scope_filter: mcp-k8s-lab                  # kube_cluster_name set by datadog-values.yaml
+  ingestion_lag: ~3-5 min after apply before orchestrator data lands
+
+preconditions:
+  - id: datadog-mcp-live
+    method: datadog-mcp
+    expect: Datadog MCP responds to a trivial call, with core + kubernetes toolsets enabled.
+    note: Verifier cannot self-authenticate. If down, main session runs /mcp (or /ddsetup) and re-dispatches.
+  - id: orchestrator-explorer-enabled
+    method: kubectl
+    expect: >
+      Cluster agent has orchestratorExplorer enabled. Confirm with:
+      kubectl exec -n {agent_namespace} <cluster-agent-pod> -- agent status | grep -A5 "Orchestrator Explorer".
+      Expect "ClusterID" set and resource collection reporting, not "Disabled".
+    note: >
+      HARD prerequisite. If off, search_datadog_k8s_resources returns EMPTY and the entire
+      lab is unusable. This is the single most important check in the file.
+
+cluster_checks:
+  - id: agent-pods-running
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get pods -n {agent_namespace} -l app.kubernetes.io/instance=datadog -o json
+    expect: Node agent and cluster agent pods Running, containers ready. No CrashLoopBackOff.
+    on_fail: Re-run setup/bootstrap.sh; check DD_API_KEY resolved from 1Password and site is correct.
+
+  - id: fault-crashloop-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get pods -n k8s-lab -l app=checkout-api -o json
+    expect: Pod in CrashLoopBackOff with restartCount > 0. Logs contain "DATABASE_URL".
+    on_fail: kubectl apply -f manifests/01-crashloop.yaml; wait and recheck.
+
+  - id: fault-oomkilled-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get pods -n k8s-lab -l app=image-resizer -o json
+    expect: lastState.terminated.reason == OOMKilled, exitCode 137, restartCount > 0.
+    on_fail: kubectl apply -f manifests/02-oomkilled.yaml; confirm limit is 64Mi.
+
+  - id: fault-stuck-rollout-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get deploy payment-gateway -n k8s-lab -o json
+    expect: status.availableReplicas < spec.replicas; pods Running but readiness 0/N.
+    on_fail: kubectl apply -f manifests/03-stuck-rollout.yaml; confirm readinessProbe path is /healthz.
+
+  - id: fault-unschedulable-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: >
+      kubectl get pods -n k8s-lab -l app=analytics-batch -o jsonpath='{.items[*].status.phase}';
+      kubectl get events -n k8s-lab --field-selector reason=FailedScheduling
+    expect: >
+      Pod phase=Pending (guaranteed in pod status), AND a FailedScheduling event mentioning
+      "Insufficient cpu" (from the events stream, not the pod object).
+    on_fail: >
+      kubectl apply -f manifests/04-unschedulable.yaml. If it unexpectedly SCHEDULED, the node
+      has >= 8 allocatable CPU — reduce node size in bootstrap.sh so the 8-core request stays Pending.
+
+  - id: fault-imagepull-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get pods -n k8s-lab -l app=notification-worker -o json
+    expect: Pod waiting with reason ImagePullBackOff or ErrImagePull. No app logs.
+    on_fail: kubectl apply -f manifests/05-imagepullbackoff.yaml.
+
+  - id: fault-quota-rejection-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: >
+      kubectl get pods -n k8s-lab-quota -l app=reporting-service;
+      kubectl get events -n k8s-lab-quota --field-selector reason=FailedCreate
+    expect: >
+      ZERO pods exist for reporting-service (admission-time rejection, not scheduling-time),
+      AND a FailedCreate event mentioning "exceeded quota: team-data-quota" and "limited: requests.cpu=500m".
+    on_fail: >
+      kubectl apply -f manifests/06-namespace-quota.yaml. If a pod DOES exist, the ResourceQuota
+      didn't apply before the Deployment did — delete and reapply in order (quota, then deployment).
+
+  - id: fault-hpa-misconfig-present
+    layer: cluster
+    method: kubectl
+    severity: blocker
+    cmd: kubectl get hpa web-frontend-hpa -n k8s-lab -o json
+    expect: >
+      status.conditions has type=AbleToScale, status=False, reason=FailedGetScale, message mentioning
+      "web-frontend-svc" not found. web-frontend deployment itself (kubectl get deploy web-frontend -n
+      k8s-lab) is healthy and Ready 2/2 — confirms the deployment and the HPA are independently fine/broken.
+    on_fail: kubectl apply -f manifests/07-hpa-misconfig.yaml.
+
+datadog_checks:
+  - id: mcp-sees-namespace
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: Ask the MCP to list Kubernetes namespaces / search resources in the k8s-lab namespace.
+    expect: k8s-lab namespace and its workloads are returned by search_datadog_k8s_resources.
+    on_fail: >
+      Empty result => orchestrator-explorer-enabled precondition failed, OR ingestion lag not elapsed.
+      Wait 5 min after apply and retry before failing.
+
+  - id: mcp-sees-crashloop-status
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: Ask the MCP to find pods in k8s-lab with pod_status:crashloopbackoff, then describe checkout-api.
+    expect: >
+      checkout-api surfaces via search_datadog_k8s_resources (pod_status:crashloopbackoff), and
+      describe_datadog_k8s_resource returns its restart count and CPU/memory requests/limits.
+      NOTE: describe confirms the *what* (status, restarts, requests/limits) but NOT the *why* —
+      it does not return a failure reason string. Proves search -> describe works end to end.
+    on_fail: Confirm mcp-sees-namespace first; then confirm the fault-crashloop-present cluster check.
+
+  - id: mcp-logs-give-root-cause
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: >
+      Ask the MCP (core toolset) to search logs for kube_deployment:checkout-api in the last hour.
+    expect: >
+      Returns "FATAL: required config DATABASE_URL is not set — aborting startup". This is the
+      actual root cause for Exercise 1 — describe alone cannot supply it.
+    on_fail: >
+      A query filtered on service:checkout-api will return EMPTY — these manifests have no unified
+      service tagging, so the log's `service` tag defaults to the container image name (busybox),
+      not the Kubernetes workload name. Retry with kube_deployment:checkout-api or pod_name:<pod>
+      before concluding logs aren't flowing.
+
+  - id: mcp-sees-oomkilled-status
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: Ask the MCP to describe the image-resizer pod in k8s-lab.
+    expect: >
+      describe_datadog_k8s_resource's Status field reads OOMKilled directly (verified live — better
+      than docs promise), with Memory Limits: 64Mi. Do NOT expect the container.memory.usage metric
+      to have data for this pod — it OOMs faster than runtime-metrics sampling can catch it. Diagnose
+      from describe's status + get_datadog_k8s_manifest's limit, not a usage-metric trend.
+    on_fail: Confirm fault-oomkilled-present cluster check; then retry after ingestion lag.
+
+  - id: mcp-manifest-readable
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: Ask the MCP for the manifest of the analytics-batch deployment in k8s-lab.
+    expect: get_datadog_k8s_manifest returns YAML showing requests.cpu "8" — confirms Exercise 4 is solvable via MCP.
+    on_fail: Manifest history may lag longer than status; note in learner instructions if consistently slow.
+
+  - id: mcp-events-need-text-fallback
+    layer: datadog
+    method: datadog-mcp
+    severity: warning
+    query: >
+      Ask the MCP (core toolset) to search events for FailedScheduling on analytics-batch, and
+      separately for the image-pull failure on notification-worker.
+    expect: >
+      A plain-text query on the resource name (e.g. "analytics-batch", "notification-worker") returns
+      the FailedScheduling / "Insufficient cpu" event and the "Back-off pulling image" /
+      ImagePullBackOff event respectively. VERIFIED LIVE: a kube_deployment:-scoped events query
+      returned EMPTY for the same event that a plain-text query found — events aren't reliably
+      tag-filterable here. Don't gate learner success on the tag-scoped query working.
+    on_fail: >
+      If even the plain-text query is empty, check ingestion lag and that fault-unschedulable-present
+      / fault-imagepull-present cluster checks pass first.
+
+  - id: mcp-quota-blindspot-confirmed
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: >
+      Ask the MCP to search Kubernetes resources of kind resourceQuota (or limitRange) in
+      k8s-lab-quota. Separately, search kind=deployment in k8s-lab-quota, then search core events
+      for plain text "reporting-service".
+    expect: >
+      The resourceQuota/limitRange search FAILS or is REJECTED — that kind isn't in the tool's
+      supported enum at all (verified live against the tool schema). The deployment search DOES
+      return reporting-service with Available:0, Ready:0/1, rollout status recentlyfailed — visible
+      even though no Pod object exists. The events search returns the "exceeded quota:
+      team-data-quota ... limited: requests.cpu=500m" FailedCreate message — the only place the
+      500m limit appears anywhere in Datadog.
+    on_fail: >
+      If the deployment/events checks fail, confirm fault-quota-rejection-present cluster check and
+      ingestion lag first. If resourceQuota search unexpectedly SUCCEEDS, the toolset has added
+      support for this kind — update lab-guide.md §4's fourth gotcha and Exercise 6's answer key,
+      since that would be a meaningful capability change.
+
+  - id: mcp-hpa-condition-visible-in-search
+    layer: datadog
+    method: datadog-mcp
+    severity: blocker
+    query: Ask the MCP to search Kubernetes resources of kind horizontalPodAutoscaler in k8s-lab.
+    expect: >
+      web-frontend-hpa returns with tag kube_condition_abletoscale:false directly in the SEARCH
+      result (verified live — no describe call needed for this signal). Reference field shows
+      "Deployment/web-frontend-svc" (the wrong name). describe_datadog_k8s_resource adds the same
+      boolean condition but NOT the FailedGetScale reason/message text — that requires a core events
+      search (plain text "web-frontend-hpa", per the tag-filter-fallback gotcha).
+    on_fail: Confirm fault-hpa-misconfig-present cluster check and ingestion lag first.
+
+  - id: mcp-group-by-inventory-works
+    layer: datadog
+    method: datadog-mcp
+    severity: warning
+    query: >
+      Ask the MCP to search Kubernetes deployments in k8s-lab grouped by team
+      (search_datadog_k8s_resources, kind=deployment, group_by=["team"]).
+    expect: >
+      Returns per-team aggregates (available_replicas, ready_replicas, current_desired_replicas)
+      in one call across all 4 teams (platform, data, payments, media) — no per-resource describe
+      needed. Confirms the "workload inventory" pattern from Exercise 7 works end to end.
+    on_fail: >
+      If empty, confirm mcp-sees-namespace passes first. This check is a nice-to-have proof of the
+      inventory pattern, not a hard blocker for the rest of the lab — hence severity:warning.
